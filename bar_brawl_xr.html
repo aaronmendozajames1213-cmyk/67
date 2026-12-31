@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Bar Brawl XR</title>
+<style>
+body{margin:0;overflow:hidden;background:#1a100c;color:#ffe9c7;font:14px Verdana,sans-serif}
+#gl{width:100vw;height:100vh;display:block}
+#hud{position:fixed;left:12px;bottom:12px;width:min(384px,70vw)}
+#top{position:fixed;left:12px;top:12px;max-width:360px}
+button{font:bold 16px Verdana;padding:10px 18px;background:#ffb02e;border:0;border-radius:4px;cursor:pointer}
+button:disabled{opacity:.5}
+</style></head><body>
+<canvas id="gl"></canvas><canvas id="hud" width="512" height="256"></canvas>
+<div id="top"><button id="vr" disabled>Checking for VR…</button>
+<p>VR: punch with the controllers, left stick moves, right stick turns, hold a hand by your face to block. Right A button draws the gun, trigger fires.<br>
+Desktop: click the game, WASD to move, hold and release left click to punch, Space to block, Q for the gun.</p></div>
+<script>
+const $=id=>document.getElementById(id),cv=$('gl'),hud=$('hud'),h=hud.getContext('2d');
+const gl=cv.getContext('webgl',{xrCompatible:true,antialias:true});
+function sh(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);return s}
+const pr=gl.createProgram();
+gl.attachShader(pr,sh(gl.VERTEX_SHADER,`attribute vec3 p,n;uniform mat4 M,VP;varying vec3 N;varying vec2 uv;
+void main(){N=mat3(M)*n;uv=vec2(p.x+.5,.5-p.y);gl_Position=VP*M*vec4(p,1.);}`));
+gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,`precision mediump float;uniform vec3 c;uniform int mode;uniform sampler2D s;varying vec3 N;varying vec2 uv;
+void main(){if(mode==1){gl_FragColor=texture2D(s,uv);return;}
+float l=mode==2?1.:.45+.55*max(dot(normalize(N),normalize(vec3(.4,.9,.3))),0.);gl_FragColor=vec4(c*l,1.);}`));
+gl.linkProgram(pr);gl.useProgram(pr);
+
+// one cube, reused for everything (+z face first, so it doubles as a screen)
+const verts=[];
+for(const [a,s] of [[2,1],[2,-1],[0,1],[0,-1],[1,1],[1,-1]])
+  for(const [i,j] of [[-1,-1],[1,-1],[1,1],[-1,-1],[1,1],[-1,1]]){
+    const p=[0,0,0],n=[0,0,0];p[a]=s/2;p[(a+1)%3]=i/2;p[(a+2)%3]=j/2;n[a]=s;verts.push(...p,...n)}
+const radii=[.5,.34,.62,.4,.46,.3,.58,.38,.5,.66,.36,.44];
+radii.forEach((r,i)=>{for(const [j,q] of [[-1,0],[i,r],[(i+1)%12,radii[(i+1)%12]]]){const a=j*Math.PI/6;verts.push(Math.cos(a)*q,0,Math.sin(a)*q,0,1,0)}});
+gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(verts),gl.STATIC_DRAW);
+['p','n'].forEach((name,i)=>{const l=gl.getAttribLocation(pr,name);gl.enableVertexAttribArray(l);gl.vertexAttribPointer(l,3,gl.FLOAT,false,24,i*12)});
+const U=n=>gl.getUniformLocation(pr,n),uM=U('M'),uVP=U('VP'),uC=U('c'),uMode=U('mode');
+gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+for(const [k,v] of [['MIN_FILTER','LINEAR'],['WRAP_S','CLAMP_TO_EDGE'],['WRAP_T','CLAMP_TO_EDGE']])gl.texParameteri(gl.TEXTURE_2D,gl['TEXTURE_'+k],gl[v]);
+
+// matrices (column major)
+function mul(a,b){const o=new Float32Array(16);for(let c=0;c<4;c++)for(let r=0;r<4;r++)for(let k=0;k<4;k++)o[c*4+r]+=a[k*4+r]*b[c*4+k];return o}
+const T=(x,y,z)=>[1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1];
+const S=(x,y,z)=>[x,0,0,0,0,y,0,0,0,0,z,0,0,0,0,1];
+const RX=a=>[1,0,0,0,0,Math.cos(a),Math.sin(a),0,0,-Math.sin(a),Math.cos(a),0,0,0,0,1];
+const RY=a=>[Math.cos(a),0,-Math.sin(a),0,0,1,0,0,Math.sin(a),0,Math.cos(a),0,0,0,0,1];
+function persp(asp){const f=1/Math.tan(.65),n=.05,F=60;return [f/asp,0,0,0,0,f,0,0,0,0,(F+n)/(n-F),-1,0,0,2*F*n/(n-F),0]}
+function box(x,y,z,w,hh,d,c,mode=0,base){let m=mul(T(x,y,z),S(w,hh,d));if(base)m=mul(base,m);
+  gl.uniformMatrix4fv(uM,false,m);gl.uniform3fv(uC,c);gl.uniform1i(uMode,mode);gl.drawArrays(gl.TRIANGLES,0,mode==1?6:36)}
+
+function splat(m,c){gl.uniformMatrix4fv(uM,false,m);gl.uniform3fv(uC,c);gl.uniform1i(uMode,2);gl.drawArrays(gl.TRIANGLES,36,36)}
+
+// state
+const rot=(v,a)=>[v[0]*Math.cos(a)+v[2]*Math.sin(a),v[1],-v[0]*Math.sin(a)+v[2]*Math.cos(a)];
+const add=(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]],sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+const len=v=>Math.hypot(...v),clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const me={x:0,z:2,yaw:0,pitch:0,ko:0,head:[0,1.6,2],hurt:0};
+const hands=[0,1].map(()=>({pos:[0,-9,0],prev:[0,-9,0],local:null,vel:[0,0,0],speed:0,on:false,pad:null}));
+let shown=0,best=0,last='Throw a punch',session=null,ref,charge=-1,punch=null,side=0,keys={},turned=false,lastT=0,hudT=0,actx;
+const shirts=[[.8,.2,.2],[.2,.45,.8],[.25,.6,.3],[.6,.3,.7]];
+const skins=[[.95,.74,.6],[.55,.36,.24],[.82,.6,.42],[.38,.24,.17]],hairs=[[.12,.07,.04],[.05,.05,.05],[.85,.65,.25],[.55,.55,.57]];
+const drops=[],stains=[],pools=[],tracers=[],rnd=a=>(Math.random()-.5)*a;
+let gun=false,gunM=null,cool=0,flash=0,aWas=false;
+const norm=v=>{const l=len(v)||1;return v.map(x=>x/l)},mid=(a,b)=>a.map((v,i)=>(v+b[i])/2);
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+function basis(o,up,fwd){const y=norm(up);let x=cross(y,fwd);if(len(x)<1e-3)x=cross(y,[1,0,0]);x=norm(x);return [...x,0,...y,0,...cross(x,y),0,...o,1]}
+
+function bleed(at,dir,speed){const f=norm(dir);
+  for(let i=Math.min(110,speed*speed*1.5|0)+8;i>0;i--){const mist=i%3==0;
+    drops.push({p:[...at],v:f.map(d=>d*speed*(mist?.15:.45)*Math.random()+rnd(mist?1:2.2)),s:mist?.008:.012+Math.random()*.02,life:mist?.25+Math.random()*.2:4})}
+  drops.splice(0,drops.length-450);
+}
+function updateBlood(dt){
+  for(let i=drops.length-1;i>=0;i--){const d=drops[i],p=d.p;d.v[1]-=9.8*dt;p.forEach((_,k)=>p[k]+=d.v[k]*dt);d.life-=dt;
+    let n=null;const lift=.003+Math.random()*.004;
+    if(p[1]<=0){p[1]=lift;n=[0,1,0]}else if(Math.abs(p[0])>=4.99){p[0]=Math.sign(p[0])*(5-lift);n=[1,0,0]}else if(Math.abs(p[2])>=3.99){p[2]=Math.sign(p[2])*(4-lift);n=[0,0,1]}
+    if(n){const w=d.s*(3+Math.random()*4);stains.push({m:mul(basis(p,n,d.v),S(w,1,w*(1+Math.min(2,len(d.v)*.3)))),c:[.28+Math.random()*.22,0,0]})}
+    if(n||d.life<0)drops.splice(i,1);
+  }
+  stains.splice(0,stains.length-350);pools.splice(0,pools.length-10);
+  for(const q of pools)q.w=Math.min(1,q.w+dt*.18);
+}
+
+// ragdoll: 0 head,1 neck,2 pelvis,3-4 shoulders,5-8 arms,9-12 legs,13-14 hips
+const REST=[[0,1.65,0],[0,1.43,0],[0,.87,0],[-.34,1.4,0],[.34,1.4,0],[-.34,1.1,0],[-.34,.8,.05],[.34,1.1,0],[.34,.8,.05],[-.13,.43,0],[-.13,.05,0],[.13,.43,0],[.13,.05,0],[-.13,.84,0],[.13,.84,0]];
+const STICKS=[],torsoPts=[1,2,3,4,13,14];
+const stick=(a,b,k=1,min=0,L)=>STICKS.push([a,b,k,min,L||len(sub(REST[a],REST[b]))]);
+torsoPts.forEach((a,i)=>torsoPts.slice(i+1).forEach(b=>stick(a,b)));
+[[0,1],[3,5],[5,6],[4,7],[7,8],[13,9],[9,10],[14,11],[11,12]].forEach(q=>stick(...q));
+stick(0,3,.3);stick(0,4,.3);stick(0,2,.2);
+stick(3,6,1,1,.3);stick(4,8,1,1,.3);stick(13,10,1,1,.45);stick(14,12,1,1,.45);stick(9,11,1,1,.2);
+function shove(n,at,push,lift){
+  if(!n.rag){const m=mul(mul(T(...n.p),RY(n.face)),RX(n.tilt));
+    n.rag=REST.map(v=>({p:[0,1,2].map(r=>m[r]*v[0]+m[4+r]*v[1]+m[8+r]*v[2]+m[12+r]),v:[0,0,0]}))}
+  let near=9;
+  n.rag.forEach((q,j)=>{const d=len(sub(q.p,at)),w=.35+Math.exp(-d*d*8);if(d<near){near=d;n.wound=j}
+    q.v=q.v.map((v,i)=>v+push[i]*w);q.v[1]+=lift});
+}
+function stepRag(R,dt){
+  const old=R.map(q=>[...q.p]);
+  for(const q of R){q.v[1]-=9.8*dt;q.p=q.p.map((v,i)=>v+q.v[i]*dt)}
+  for(let it=0;it<8;it++){
+    for(const [a,b,k,min,L] of STICKS){const A=R[a].p,B=R[b].p,d=sub(B,A),l=len(d)||1;if(min&&l>=L)continue;
+      const c=(l-L)/l*.5*k;for(let i=0;i<3;i++){A[i]+=d[i]*c;B[i]-=d[i]*c}}
+    R.forEach((q,j)=>{const p=q.p,r=j?.09:.15;p[0]=clamp(p[0],r-5,5-r);p[2]=clamp(p[2],r-4,4-r);
+      if(p[0]>3.25&&p[1]<1.2&&p[2]>-3.2&&p[2]<2.4){if(old[j][1]>=1.19)p[1]=1.2;else p[0]=3.25}
+      p[1]=Math.max(r,p[1])});
+  }
+  R.forEach((q,j)=>{const ground=q.p[1]<=.16||(q.p[0]>3.25&&q.p[1]<1.22);
+    q.v=q.p.map((v,i)=>clamp((v-old[j][i])/dt,-14,14)*(ground&&i!=1?.85:.995))});
+}
+
+function drawNpc(n){
+  let torso,head,arms,legs;
+  if(n.rag){const P=n.rag.map(q=>q.p),fwd=cross(sub(P[4],P[3]),sub(P[1],P[2])),bone=(a,b)=>basis(P[a],sub(P[a],P[b]),fwd);
+    torso=mul(basis(P[2],sub(P[1],P[2]),fwd),T(0,-.87,0));head=mul(basis(P[0],sub(P[0],P[1]),fwd),T(0,-1.65,0));
+    arms=[[bone(3,5),bone(5,6)],[bone(4,7),bone(7,8)]];legs=[[bone(13,9),bone(9,10)],[bone(14,11),bone(11,12)]];
+  }else{
+    const root=mul(mul(T(...n.p),RY(n.face)),RX(n.tilt)),joint=(m,x,y,z,a)=>mul(m,mul(T(x,y,z),RX(a)));
+    torso=head=root;arms=[];legs=[];
+    for(const s of [-1,1]){
+      const leg=joint(root,s*.13,.84,0,s*n.swing),hit=s>0&&n.atk;
+      legs.push([leg,joint(leg,0,-.41,0,Math.max(0,s*n.swing))]);
+      const arm=joint(root,s*.34,1.4,0,hit?(n.atk<.6?.7*n.atk/.6:-1.5):-.35+s*n.swing*.4);
+      arms.push([arm,joint(arm,0,-.3,0,hit&&n.atk>=.6?-.05:-1.6)]);
+    }
+  }
+  const c=n.hit>.25?[1,1,1]:n.c,k=n.skin,hair=n.hair,pants=[.15,.17,.26],black=[.04,.03,.03],red=[.5,0,0],vest=c.map(v=>v*.6);
+  const b=(m,x,y,z,w,h2,d,col)=>box(x,y,z,w,h2,d,col,0,m);
+  const tb=(...a)=>b(torso,...a),hb=(...a)=>b(head,...a);
+  legs.forEach(([leg,shin])=>{b(leg,0,-.2,0,.2,.42,.22,pants);b(shin,0,-.17,0,.17,.36,.19,pants);b(shin,0,-.38,.05,.19,.11,.32,black)});
+  arms.forEach(([arm,fore])=>{b(arm,0,-.04,0,.18,.16,.2,c);b(arm,0,-.17,0,.13,.28,.15,c);
+    b(fore,0,-.12,0,.11,.26,.12,k);b(fore,0,-.24,0,.13,.05,.14,black);b(fore,0,-.32,0,.14,.14,.15,k)});
+  for(const s of [-1,1]){
+    hb(s*.165,1.65,0,.04,.09,.07,k);hb(s*.07,1.685,.153,.065,n.hp<=0?.01:.035,.006,[.95,.95,.95]);
+    if(n.hp>0)hb(s*.065,1.685,.158,.025,.03,.006,black);
+    hb(s*.07,1.73,.156,.09,.022,.012,hair);tb(s*.18,1.22,.146,.13,.46,.012,vest);
+  }
+  tb(0,.87,0,.44,.14,.27,pants);tb(0,.95,0,.46,.06,.29,black);tb(0,.95,.15,.09,.07,.01,[.85,.65,.25]);
+  tb(0,1.08,0,.44,.24,.26,c);tb(0,1.31,0,.54,.3,.3,c);tb(0,1.43,.155,.16,.07,.01,k);tb(0,1.49,0,.13,.08,.14,k);
+  hb(0,1.65,0,.3,.3,.3,k);hb(0,1.645,.17,.055,.085,.05,k.map(v=>v*.9));hb(0,1.57,.153,.12,n.atk?.045:.02,.006,[.35,.08,.08]);
+  hb(0,1.815,-.01,.33,.07,.33,hair);hb(0,1.72,-.15,.32,.2,.05,hair);
+  if(n.look==0)hb(0,1.88,.02,.07,.09,.28,hair);
+  if(n.look==1)hb(0,1.53,.13,.26,.09,.07,hair);
+  if(n.look==2){hb(0,1.87,0,.36,.07,.36,c);hb(0,1.845,.22,.3,.025,.14,c)}
+  if(n.look==3)hb(0,1.6,.165,.19,.035,.03,hair);
+  if(n.hp<70)hb(.07,1.66,.155,.1,.08,.004,[.3,.1,.35]);
+  if(n.hp<60){hb(0,1.585,.172,.035,.06,.02,red);hb(-.07,1.54,.155,.04,.07,.006,red);tb(-.1,1.33,.158,.14,.12,.006,red)}
+  if(n.hp<30){hb(-.1,1.77,.156,.07,.06,.006,red);tb(.06,1.16,.14,.08,.16,.006,red);tb(.1,1.36,.162,.09,.14,.006,red)}
+  if(n.hp>0){const at=n.rag?n.rag[0].p:add(n.p,[0,1.65,0]),bar=mul(T(...at),RY(n.face));
+    box(0,.4,0,.5,.06,.02,black,2,bar);box(0,.4,.015,.5*n.hp/100,.05,.02,[.3,.9,.3],2,bar)}
+}
+function spawn(n,i){Object.assign(n,{skin:skins[i],hair:hairs[i],look:i,step:0,swing:0,rag:null,spurt:0,pooled:false,p:[-3.5+i*1.8,0,-3],v:[0,0,0],hp:100,state:'walk',tilt:0,face:0,t:0,atk:0,cd:1.5+i*.7,hit:0,c:shirts[i]})}
+const npcs=shirts.map((_,i)=>{const n={};spawn(n,i);return n});
+
+function thud(power){if(!actx)return;const o=actx.createOscillator(),g=actx.createGain(),t=actx.currentTime;
+  o.type='triangle';o.frequency.setValueAtTime(90+power*160,t);o.frequency.exponentialRampToValueAtTime(35,t+.18);
+  g.gain.setValueAtTime(.2+power*.6,t);g.gain.exponentialRampToValueAtTime(.001,t+.2);o.connect(g).connect(actx.destination);o.start(t);o.stop(t+.2)}
+function bang(){if(!actx)return;const b=actx.createBuffer(1,actx.sampleRate*.2,actx.sampleRate),d=b.getChannelData(0),src=actx.createBufferSource();
+  for(let i=0;i<d.length;i++)d[i]=rnd(1)*Math.pow(1-i/d.length,4);src.buffer=b;src.connect(actx.destination);src.start()}
+const buzz=(hd,p,ms)=>hd.pad?.hapticActuators?.[0]?.pulse(Math.min(1,p),ms);
+const aim=n=>{const P=n.rag?.map(q=>q.p);return P?[[P[0],.17,100],[mid(P[1],P[2]),.28,34],[P[2],.22,25]]:[[add(n.p,[0,1.65,0]),.17,100],[add(n.p,[0,1.15,0]),.28,34],[add(n.p,[0,.7,0]),.22,25]]};
+function hurt(n,dmg,at,push,lift){
+  if(n.hp>0&&n.hp<=dmg)me.ko++;
+  n.hp-=dmg;n.hit=.35;n.atk=0;n.cd=1.2;n.t=1.6;n.spurt=1.2;
+  shove(n,at,push,lift);
+}
+function strike(n,hand,speed,dir){
+  const dmg=Math.round(Math.min(60,Math.pow(speed-1,1.5)*4)),k=speed*speed*.12,f=Math.hypot(dir[0],dir[2])||1;
+  hurt(n,dmg,hand.pos,[dir[0]/f*k,0,dir[2]/f*k],.3+speed*.3);
+  best=Math.max(best,speed);last=`${speed.toFixed(1)} m/s hit, ${dmg} damage`;
+  thud(Math.min(1,speed/8));bleed(hand.pos,dir,Math.min(9,speed));buzz(hand,speed/7,60+speed*15);
+}
+function fire(from,dir,muzzle,hand){
+  if(cool>0)return;cool=.22;flash=.05;
+  let t=12,got=null;
+  for(const n of npcs)for(const [c,r,dmg] of aim(n)){const q=sub(c,from),along=q[0]*dir[0]+q[1]*dir[1]+q[2]*dir[2];
+    if(along>0&&along<t&&len(sub(q,dir.map(d=>d*along)))<r){t=along;got=[n,dmg]}}
+  const end=from.map((v,i)=>v+dir[i]*t);
+  if(got){hurt(got[0],got[1],end,dir.map(d=>d*2.2),.4);bleed(end,dir,9);bleed(end,dir.map(d=>-d),3);last=`Shot, ${got[1]} damage`}
+  tracers.push({a:muzzle,b:end,t:.06});bang();buzz(hand,1,70);
+}
+
+function update(dt){
+  for(const hd of hands){if(!hd.on)continue;
+    const sp=hd.speed;
+    for(const n of npcs){
+      if(n.hit>0||sp<1.5)continue;
+      if(aim(n).some(([c,r])=>[0,.5,1].some(s=>len(sub(hd.pos.map((v,i)=>hd.prev[i]+(v-hd.prev[i])*s),c))<r+.07)))strike(n,hd,sp,hd.vel);
+    }
+    shown=Math.max(shown,sp);
+  }
+  shown=Math.max(0,shown-dt*5);
+  const guard=keys.Space||(session&&hands.some(hd=>hd.on&&len(sub(hd.pos,me.head))<.35));
+  npcs.forEach((n,i)=>{
+    n.hit-=dt;
+    if(n.rag){
+      stepRag(n.rag,dt);n.t-=dt;
+      const hip=n.rag[2].p;n.p=[hip[0],0,hip[2]];
+      if(n.spurt>0){n.spurt-=dt;const w=n.rag[n.wound].p,beat=Math.max(0,Math.sin(n.spurt*18));
+        if(beat>.3)drops.push({p:[...w],v:[rnd(.8),beat*1.8,rnd(.8)],s:.012+Math.random()*.012,life:4})}
+      if(n.hp<=0){
+        if(!n.pooled&&n.t<.4){n.pooled=true;pools.push({x:hip[0],z:hip[2],w:.1,turn:Math.random()*6})}
+        if(n.t<-5)spawn(n,i);
+      }else if(n.t<0){n.rag=null;n.p=[clamp(hip[0],-4.7,3),0,clamp(hip[2],-3.7,3.7)];n.tilt=-1.3;n.swing=0}
+      return;
+    }
+    const dx=me.head[0]-n.p[0],dz=me.head[2]-n.p[2],d=Math.hypot(dx,dz)||1;
+    n.face=Math.atan2(dx,dz);n.tilt=Math.min(0,n.tilt+dt*3);
+    let mx=0,mz=0;
+    if(!n.tilt&&d>.8&&!n.atk){mx=dx/d*.8;mz=dz/d*.8}
+    for(const o of npcs){const ox=n.p[0]-o.p[0],oz=n.p[2]-o.p[2],od=Math.hypot(ox,oz);if(o!=n&&!o.rag&&od<.7&&od>0){mx+=ox/od;mz+=oz/od}}
+    n.p[0]=clamp(n.p[0]+mx*dt,-4.7,3);n.p[2]=clamp(n.p[2]+mz*dt,-3.7,3.7);
+    const pace=Math.min(1,Math.hypot(mx,mz));n.step+=dt*6*pace;n.swing=Math.sin(n.step)*.5*pace;
+    n.cd-=dt;
+    if(!n.atk&&!n.tilt&&n.cd<0&&d<1)n.atk=.001;
+    if(n.atk){const before=n.atk;n.atk+=dt;
+      if(before<.6&&n.atk>=.6&&d<1.1){if(guard)last='Blocked';else{last='You got tagged';me.hurt=.2}thud(.3)}
+      if(n.atk>.85){n.atk=0;n.cd=1.5+Math.random()}}
+  });
+  me.hurt-=dt;cool-=dt;flash-=dt;
+  for(let i=tracers.length-1;i>=0;i--)if((tracers[i].t-=dt)<0)tracers.splice(i,1);
+  updateBlood(dt);
+}
+
+function drawHud(){
+  h.fillStyle=me.hurt>0?'#7a1410':'#24140e';h.fillRect(0,0,512,256);
+  h.fillStyle='#ffe9c7';h.font='bold 34px Verdana';h.fillText(`Speed ${shown.toFixed(1)} m/s`,20,48);
+  h.fillStyle='#000';h.fillRect(20,66,472,42);
+  h.fillStyle=`hsl(${Math.max(0,110-shown*14)},90%,50%)`;h.fillRect(20,66,472*Math.min(1,shown/9),42);
+  h.fillStyle='#ffe9c7';h.font='26px Verdana';
+  h.fillText(last,20,148);h.fillText(`Best ${best.toFixed(1)} m/s`,20,188);h.fillText(`Health ∞    KOs ${me.ko}`,20,228);
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,hud);
+}
+
+function scene(){
+  const wood=[.36,.2,.1],dark=[.22,.12,.07],brass=[.85,.65,.25];
+  for(let i=0;i<10;i++)box(-4.5+i,-.05,0,.98,.1,8,i%2?[.4,.26,.15]:[.33,.21,.12]);
+  box(0,1.5,-4.1,10,3,.2,[.45,.14,.12]);box(0,1.5,4.1,10,3,.2,[.45,.14,.12]);
+  box(-5.1,1.5,0,.2,3,8,[.16,.28,.22]);box(5.1,1.5,0,.2,3,8,[.16,.28,.22]);
+  box(3.6,.55,-.4,.7,1.1,5.6,wood);box(3.55,1.13,-.4,.9,.08,5.8,dark);box(3.15,.2,-.4,.06,.06,5.6,brass,2);
+  for(const y of [1.3,1.9]){box(4.85,y,-.4,.3,.05,5,dark);
+    for(let i=0;i<14;i++)box(4.85,y+.18,-2.7+i*.35,.09,.3,.09,[[.2,.6,.3],[.7,.4,.1],[.3,.5,.8]][i%3],2)}
+  for(let z=-2.6;z<2;z+=1.1){box(3,.4,z,.08,.8,.08,brass);box(3,.82,z,.34,.1,.34,[.6,.1,.1])}
+  for(const z of [-2.6,0,2.6]){box(-4.4,.4,z,.12,.8,.12,dark);box(-4.4,.82,z,.8,.07,.8,wood)}
+  for(const x of [-2,1.5])box(x,2.7,0,.4,.2,.4,[1,.8,.4],2);
+  box(0,2.75,-3.98,3.4,.08,.02,[1,.2,.6],2);
+  box(0,1.9,-3.98,2.6,1.3,.02,[1,1,1],1);
+  npcs.forEach(drawNpc);
+  for(const q of stains)splat(q.m,q.c);
+  for(const q of pools)splat(mul(T(q.x,.01,q.z),mul(RY(q.turn),S(q.w,1,q.w*.8))),[.3,0,0]);
+  for(const d of drops)box(0,0,0,1,1,1,[.68,.01,.01],2,mul(basis(d.p,d.v,[0,0,1]),S(d.s,d.s*(1+len(d.v)*.7),d.s)));
+  for(const q of tracers)box(0,0,0,1,1,1,[1,.9,.5],2,mul(basis(mid(q.a,q.b),sub(q.b,q.a),[0,0,1]),S(.008,len(sub(q.b,q.a)),.008)));
+  if(gunM){const metal=[.2,.21,.24];box(0,.025,-.07,.045,.055,.22,metal,0,gunM);box(0,-.04,.015,.04,.11,.055,[.08,.07,.07],0,gunM);
+    if(flash>0)box(0,.025,-.21,.08,.08,.06,[1,.8,.2],2,gunM)}
+  if(me.cross&&gun)box(...me.cross,.006,.006,.006,[1,1,1],2);
+  hands.forEach((hd,i)=>{if(!hd.on)return;
+    if(gun&&i==1)return;
+    box(...hd.pos,.13,.13,.15,[.9,.15,.1]);
+    const k=Math.min(1,hd.speed/9);
+    box(hd.pos[0],hd.pos[1]+.1+k*.1,hd.pos[2],.025,.02+k*.2,.025,[k,1-k,.1],2);
+    if(i==0&&session){const m=mul(T(hd.pos[0],hd.pos[1]+.2,hd.pos[2]),RY(me.headYaw));box(-.14,0,0,.22,.11,.001,[1,1,1],1,m)}
+  });
+}
+
+function move(mx,mz,yaw,dt){const v=rot([mx,0,mz],yaw);me.x+=v[0]*2*dt;me.z+=v[2]*2*dt}
+
+function frame(t,xf){
+  if(session&&!xf)return;
+  (session||window).requestAnimationFrame(frame);
+  const dt=Math.min(.05,(t-lastT)/1000)||.016;lastT=t;
+  let views=[];
+  if(session){
+    const pose=xf.getViewerPose(ref);if(!pose)return;
+    const hp=pose.transform.position,m=pose.transform.matrix,local=[hp.x,hp.y,hp.z];
+    me.headYaw=Math.atan2(m[8],m[10])+me.yaw;
+    hands.forEach(hd=>hd.on=false);gunM=null;me.cross=null;
+    for(const src of session.inputSources){
+      const i=src.handedness=='left'?0:1,pad=src.gamepad,space=src.gripSpace,gp=space&&xf.getPose(space,ref);
+      const ax=pad?.axes[2]||0,ay=pad?.axes[3]||0;
+      if(i==0&&Math.hypot(ax,ay)>.2)move(ax,ay,me.headYaw,dt);
+      if(i==1){if(Math.abs(ax)>.7&&!turned){const before=add(rot(local,me.yaw),[me.x,0,me.z]);me.yaw-=Math.sign(ax)*Math.PI/4;
+          const r=rot(local,me.yaw);me.x=before[0]-r[0];me.z=before[2]-r[2];hands.forEach(q=>q.local=null)}turned=Math.abs(ax)>.7}
+      if(!gp)continue;
+      const hd=hands[i],p=gp.transform.position,now=[p.x,p.y,p.z];
+      // velocity comes from real hand motion only, so walking does not count
+      const raw=hd.local?sub(now,hd.local).map(v=>v/dt):[0,0,0];
+      hd.local=now;hd.vel=rot(raw,me.yaw).map((v,k)=>(v+hd.vel[k])/2);hd.speed=Math.min(15,len(hd.vel));
+      hd.prev=hd.pos;hd.pos=add(rot(now,me.yaw),[me.x,0,me.z]);hd.on=true;hd.pad=pad;
+      if(i==1){const a=!!pad?.buttons[4]?.pressed;if(a&&!aWas)gun=!gun;aWas=a;
+        const ray=gun&&xf.getPose(src.targetRaySpace,ref);
+        if(ray){gunM=mul(mul(T(me.x,0,me.z),RY(me.yaw)),ray.transform.matrix);gunM.set(hd.pos,12);
+          const dir=[-gunM[8],-gunM[9],-gunM[10]];
+          if(pad?.buttons[0]?.pressed)fire(hd.pos,dir,hd.pos.map((v,k)=>v+dir[k]*.2),hd)}}
+    }
+    // keep your head inside the room
+    let w=add(rot(local,me.yaw),[me.x,0,me.z]);
+    me.x+=clamp(w[0],-4.8,3)-w[0];me.z+=clamp(w[2],-3.8,3.8)-w[2];
+    me.head=add(rot(local,me.yaw),[me.x,0,me.z]);
+    const inv=mul(RY(-me.yaw),T(-me.x,0,-me.z)),layer=session.renderState.baseLayer;
+    gl.bindFramebuffer(gl.FRAMEBUFFER,layer.framebuffer);
+    views=pose.views.map(v=>({vp:mul(v.projectionMatrix,mul(v.transform.inverse.matrix,inv)),r:layer.getViewport(v)}));
+  }else{
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    move(!!keys.KeyD-!!keys.KeyA,!!keys.KeyS-!!keys.KeyW,me.yaw,dt);
+    me.x=clamp(me.x,-4.8,3);me.z=clamp(me.z,-3.8,3.8);me.head=[me.x,1.6,me.z];
+    const look=mul(RY(me.yaw),RX(me.pitch));
+    const world=v=>[0,1,2].map(r=>look[r]*v[0]+look[4+r]*v[1]+look[8+r]*v[2]+me.head[r]);
+    if(charge>=0){charge+=dt;shown=2+7*Math.min(1,charge/.8)}
+    if(punch){punch.t+=dt;if(punch.t>.22)punch=null}
+    hands.forEach((hd,i)=>{const s=i?1:-1,active=punch&&punch.side==i,e=active?Math.sin(punch.t/.22*Math.PI):0;
+      hd.prev=hd.pos;hd.pos=world([s*(.25-.2*e),-.27+.12*e,-.45-.65*e]);hd.on=true;
+      hd.speed=active?punch.speed:0;hd.vel=[-look[8],0,-look[10]];
+      if(gun&&i==1){hd.pos=world([.17,-.17,-.45]);hd.speed=0}});
+    gunM=null;me.cross=world([0,0,-.5]);
+    if(gun){const at=hands[1].pos,dir=[-look[8],-look[9],-look[10]];gunM=mul(T(...at),look);
+      if(keys.fire)fire(me.head,dir,at.map((v,k)=>v+dir[k]*.2),hands[1])}
+    cv.width=innerWidth;cv.height=innerHeight;
+    const view=mul(RX(-me.pitch),mul(RY(-me.yaw),T(-me.x,-1.6,-me.z)));
+    views=[{vp:mul(persp(cv.width/cv.height),view),r:{x:0,y:0,width:cv.width,height:cv.height}}];
+  }
+  update(dt);
+  if(t-hudT>50){drawHud();hudT=t}
+  gl.enable(gl.DEPTH_TEST);gl.clearColor(.1,.06,.05,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  for(const v of views){gl.viewport(v.r.x,v.r.y,v.r.width,v.r.height);gl.uniformMatrix4fv(uVP,false,v.vp);scene()}
+}
+
+const audio=()=>{actx=actx||new AudioContext();actx.resume()};
+onkeydown=e=>{keys[e.code]=true;if(e.code=='KeyQ'&&!e.repeat){gun=!gun;charge=-1}};onkeyup=e=>keys[e.code]=false;
+cv.onmousedown=e=>{audio();if(document.pointerLockElement!=cv)cv.requestPointerLock();else if(e.button==0){if(gun)keys.fire=true;else charge=0}};
+onmouseup=()=>{keys.fire=false;if(charge<0)return;punch={t:0,side:side^=1,speed:2+7*Math.min(1,charge/.8)};charge=-1};
+onmousemove=e=>{if(document.pointerLockElement!=cv)return;me.yaw-=e.movementX*.0025;me.pitch=clamp(me.pitch-e.movementY*.0025,-1.2,1.2)};
+
+const btn=$('vr');
+(navigator.xr?navigator.xr.isSessionSupported('immersive-vr'):Promise.resolve(false)).then(ok=>{
+  btn.disabled=!ok;btn.textContent=ok?'Enter VR':'No VR found, play on desktop'}).catch(()=>btn.textContent='VR is blocked on this page');
+btn.onclick=async()=>{
+  audio();
+  try{
+    const s=await navigator.xr.requestSession('immersive-vr',{requiredFeatures:['local-floor']});
+    await gl.makeXRCompatible();
+    s.updateRenderState({baseLayer:new XRWebGLLayer(s,gl)});
+    ref=await s.requestReferenceSpace('local-floor');
+    me.yaw=0;me.pitch=0;charge=-1;punch=null;keys={};hands.forEach(q=>q.local=null);
+    s.onend=()=>{session=null;me.yaw=0;requestAnimationFrame(frame)};
+    session=s;s.requestAnimationFrame(frame);
+  }catch(e){btn.textContent='VR failed: '+e.message}
+};
+requestAnimationFrame(frame);
+</script></body></html>
